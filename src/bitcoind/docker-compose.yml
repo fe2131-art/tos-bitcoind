@@ -1,0 +1,267 @@
+# ============================================================
+# bitcoind v28.0 for TOS 7 (#1111)
+# - Upstream: https://github.com/lncm/docker-bitcoind
+#   (MIT, see upstream-LICENSE.txt; GitHub repo license
+#   field says MIT, LICENSE text itself settles it:
+#   1,094 B, sha256
+#   217b66d4d24c91a4ff9498a1d4d2ca4b2cdc7e21a55bf6aec029fc31386e7fac,
+#   the canonical MIT text. No carve-out, no commercial
+#   licence.) Bitcoin Core itself (github.com/bitcoin/bitcoin)
+#   is also MIT licensed.
+#   Image definition is the upstream repo itself
+#   (28.0/Dockerfile, built by
+#   .github/workflows/on-tag.yml for linux/amd64,
+#   linux/arm64 and linux/arm v7; push to
+#   docker.io/lncm/bitcoind with :vX.Y.Z and per-arch
+#   tags, aggregated by docker manifest -- this is the
+#   official image, not a third-party mirror. The repo has
+#   git tag v28.0+build62 and no GitHub releases.)
+# - Image: lncm/bitcoind:v28.0 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-29:
+#   amd64 20,276,955 B
+#   sha256:753c20c5b8c6d2f0fee9f0f3687b4cb1b4fa3d2588b33a0d8fa72422f1faa72b,
+#   arm64 19,915,561 B
+#   sha256:47e5b3b66d76895b5381ae20d33718b573ae31dbce1bb9da94c2753bbc61c91b;
+#   manifest index sha256:1d335a5adbfac6d66cee20b62b339385819dc75f8cb60c6c5773922cec4c25ef.
+#   The version tag v28.0 is pinned; latest does not exist.
+#   The image config (both arches) says User "bitcoind"
+#   (non-root default, UID 1000), Entrypoint ["bitcoind"],
+#   Cmd ["-zmqpubrawblock=tcp://0.0.0.0:28332",
+#   "-zmqpubrawtx=tcp://0.0.0.0:28333"], ExposedPorts
+#   18332/tcp + 18333/tcp + 18443/tcp + 18444/tcp +
+#   28332/tcp + 28333/tcp + 8080/tcp + 8332/tcp + 8333/tcp,
+#   Volumes /data/.bitcoin/, no HEALTHCHECK, no HOME env.
+# - License: MIT.
+# - Single container, TWO published ports: JSON-RPC + REST
+#   on 8332 inside, 19725 on the NAS (the x-app-meta web
+#   port); P2P on 8333 inside, 19727 on the NAS. Plain
+#   HTTP by design for RPC/REST (Bitcoin Core RPC has no
+#   TLS). The server binds RPC to 0.0.0.0:8332 and P2P to
+#   0.0.0.0:8333 by default (bitcoin.conf below).
+#   NOT published: testnet 18332/18333, regtest
+#   18443/18444, ZMQ 28332/28333 (the stock CMD ZMQ args
+#   are replaced by the wrapper entrypoint, so ZMQ is
+#   off), and 8080 (nothing listens there: the
+#   Dockerfile comment calls it the "REST interface" but
+#   Bitcoin Core v28.0 doc/REST-interface.md says REST
+#   runs on the JSON-RPC port, 8332 on mainnet).
+# - Non-root: the image already runs as USER bitcoind
+#   (UID == GID == 1000; Dockerfile comment and README
+#   both say so; the upstream compose example also uses
+#   user: 1000:1000). This package makes it explicit with
+#   user "1000:1000" (the TOS uid-1000 convention). No
+#   root_exemption is needed: root is avoided, so V1 does
+#   not apply. cap_add is not needed (no privileged ports,
+#   no capabilities).
+# - D18 fallback (live dir): the stock binary cannot
+#   start when the data directory is not writable
+#   (upstream README Troubleshooting: permissions are
+#   assumed UID 1000, fix is chown -R 1000.1000). If the
+#   TOS review lab creates appdata root-owned, uid 1000
+#   cannot write and the container dies before serving
+#   anything. The wrapper therefore probes writability of
+#   /data/.bitcoin with a touch probe and, when it fails,
+#   redirects ONLY via -datadir to /tmp/bitcoind-live/.bitcoin.
+#   No directory is copied (the cp -a mode trap of
+#   2026-12-20 cannot fire); readable existing small files
+#   (bitcoin.conf, peers.dat, banlist.dat,
+#   fee_estimates.dat) are imported file-by-file with
+#   chmod u+w right after the copy. blocks/ and
+#   chainstate/ are NOT imported (chainstate alone is
+#   ~8-14 GB; copying them into a live dir is a waste of
+#   capacity and time), so a fallback start re-syncs from
+#   scratch -- the WARNING says so. .cookie is regenerated
+#   on every start and is not imported either. On a normal
+#   install the mount is writable and the fallback never
+#   fires. This design differs from the Tile38 -2 /
+#   Pluton -2 / GOFF -3 live-dir fallbacks (datadir switch
+#   instead of file copying), but it is still Phase C's
+#   decision point in the boot check: if the fallback
+#   itself breaks startup, redesign before submitting --
+#   the same implementation is NOT reused unverified
+#   (Tile38/Pluton/GOFF lesson).
+# - bitcoin.conf: the wrapper writes one ONLY when the
+#   effective datadir has none (an existing file is never
+#   overwritten, so a user raising prune keeps their
+#   edit). Values follow the upstream author's own sample
+#   (lncm/thebox-compose-system bitcoin/bitcoin.conf):
+#   server=1, rest=1, prune=550, dbcache=256,
+#   maxconnections=8, maxmempool=512, maxuploadtarget=5000,
+#   listen=1, port=8333, rpcport=8332, plus rpcbind and
+#   rpcallowip (see below) and bech32 address types. The
+#   sample's Tor settings and its uacomment are NOT copied
+#   (Tor would break single-container completeness; the
+#   uacomment is the author's editorial comment).
+# - Auth (S4): NO default password. rpcuser/rpcpassword
+#   are NOT set: Bitcoin Core generates unique login
+#   credentials on every start into .cookie (mode 600) in
+#   the datadir (doc/JSON-RPC-interface.md, v28.0), and
+#   bitcoin-cli reads it automatically. The REST API is
+#   unauthenticated read-only by upstream design (public
+#   chain data only). The .lang / Remarks disclose this.
+# - rpcbind/rpcallowip: rpcbind=0.0.0.0 and
+#   rpcallowip=0.0.0.0/0 are REQUIRED, not a choice: the
+#   default RPC bind is loopback-only, and a connection
+#   forwarded through the Docker port mapping arrives from
+#   the bridge gateway (or the LAN client IP), not from
+#   127.0.0.1, so rpcallowip=127.0.0.1 would 403 every
+#   host-port connection. RPC itself still needs the
+#   random .cookie credentials; REST is read-only public
+#   chain data. Keep it on a trusted LAN only, never
+#   expose it to the internet (Bitcoin Core's own warning
+#   in doc/JSON-RPC-interface.md). The .lang / Remarks
+#   disclose the LAN-only shape (NATS / Mosquitto
+#   precedent).
+# - Pruning (C9): prune=550 is the minimum Bitcoin Core
+#   accepts (below 550 the daemon refuses to start).
+#   Pruning keeps disk use near 16 GB (0.6 GB of blocks +
+#   ~8-14 GB chainstate), but the first sync STILL
+#   downloads and validates the whole chain (~800 GB as of
+#   Dec 2026) and takes hours to days. The .lang / Remarks
+#   say so. The boot check does NOT wait for sync to
+#   finish (startup + RPC response is the check). txindex
+#   is NOT set (incompatible with pruning).
+# - Telemetry (C8): none. bitcoind has no telemetry and
+#   no self-update check. Its only outbound traffic is
+#   Bitcoin P2P (peers + DNS seeds for peer discovery),
+#   which is the function of the app.
+# - Healthcheck: the image ships none, so the compose
+#   adds a real probe with the image's own bitcoin-cli:
+#   getblockcount answers once RPC is up, including during
+#   initial block download. Not a --version probe. The
+#   probe reads the effective datadir from the marker file
+#   /tmp/bitcoind-datadir written by the wrapper (so the
+#   D18 fallback path is probed too). The image has no
+#   curl/wget, so bitcoin-cli is the only probe tool.
+#   start_period 120s covers first-start file creation;
+#   the boot check measures the real time to first RPC
+#   response and the start_period is adjusted here if
+#   120s proves wrong.
+# - HOME: the image config sets no HOME env var; the
+#   passwd home is /data (adduser --home /data/). The
+#   wrapper passes -datadir explicitly so startup does
+#   not depend on HOME, and the compose sets HOME=/data
+#   (matching the passwd home) as belt and braces.
+# - Staleness: v28.0 was pushed 2025-01-19; lncm has
+#   published no newer tag (all 194 Hub tags checked),
+#   while Bitcoin Core itself is at 32.1 (Oct 2026). The
+#   .lang / Remarks disclose the version's age. Re-check
+#   for a newer lncm tag before submitting.
+# - read_only is NOT set (not a TOS package requirement;
+#   the app writes its state to /data/.bitcoin by design).
+# - Volumes: one mount, under the TOS appdata tree.
+#   /data/.bitcoin holds blocks/, chainstate/,
+#   bitcoin.conf, .cookie, peers.dat and debug.log.
+# - stop_grace_period 300s (upstream's own compose
+#   example uses 15m30s; 300s is the NAS-friendly value
+#   and dbcache=256 flushes fast. The boot check measures
+#   the real shutdown time and 300s is raised here if it
+#   proves too short).
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: lncm/bitcoind:v28.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    stop_grace_period: 300s
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - HOME=/data
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/.bitcoin:/data/.bitcoin
+    ports:
+      - "19725:8332"
+      - "19727:8333"
+    # Wrapper entrypoint (sh -c: the image is Alpine, so
+    # /bin/sh exists; there is no tini, curl or wget in the
+    # image). It (1) touch-probes writability of
+    # /data/.bitcoin, (2) when not writable, redirects via
+    # -datadir to a live dir under /tmp (D18; chain data in
+    # the live dir does not survive a container recreation
+    # and a fallback start re-syncs from scratch -- blocks/
+    # and chainstate/ are NOT copied), importing readable
+    # existing small files file-by-file with chmod u+w
+    # right after the copy, (3) writes bitcoin.conf ONLY
+    # when the effective datadir has none (an existing file
+    # is never overwritten), (4) records the effective
+    # datadir in /tmp/bitcoind-datadir for the healthcheck,
+    # (5) then execs the stock binary so PID 1 stays with
+    # bitcoind itself. The stock CMD (ZMQ args) is replaced
+    # by this entrypoint, so ZMQ is off.
+    # No sed is used in the wrapper (the YAML
+    # double-quoted-scalar sed `a\` trap of 2026-12-27
+    # cannot fire).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # WRAPPER-BEGIN
+        DATADIR="/data/.bitcoin"
+        LIVE="/tmp/bitcoind-live/.bitcoin"
+        if touch "$DATADIR/.bitcoind-write-probe" 2>/dev/null; then
+          rm -f "$DATADIR/.bitcoind-write-probe"
+        else
+          echo "[bitcoind-wrapper] WARNING: /data/.bitcoin is not writable (TOS appdata root-owned?); using live dir /tmp/bitcoind-live/.bitcoin -- chain data will not survive a container recreation and sync restarts from scratch" >&2
+          mkdir -p "$LIVE"
+          for f in bitcoin.conf peers.dat banlist.dat fee_estimates.dat; do
+            if [ -f "$DATADIR/$f" ] && [ -r "$DATADIR/$f" ]; then
+              cp "$DATADIR/$f" "$LIVE/$f" 2>/dev/null && chmod u+w "$LIVE/$f" 2>/dev/null || echo "[bitcoind-wrapper] WARNING: could not import $DATADIR/$f" >&2
+            elif [ -f "$DATADIR/$f" ]; then
+              echo "[bitcoind-wrapper] WARNING: $DATADIR/$f exists but is not readable -- it will not be imported" >&2
+            fi
+          done
+          chmod -R u+w "$LIVE" 2>/dev/null
+          DATADIR="$LIVE"
+        fi
+        if [ ! -f "$DATADIR/bitcoin.conf" ]; then
+          cat > "$DATADIR/bitcoin.conf" <<'EOF'
+        # bitcoin.conf generated on first start by the TOS package wrapper.
+        # Values follow the upstream author's own sample
+        # (lncm/thebox-compose-system bitcoin/bitcoin.conf), except
+        # rpcbind/rpcallowip (required so the Docker-mapped RPC port works)
+        # and the Tor/uacomment lines (not copied).
+        # Prune: 550 MiB is the minimum Bitcoin Core accepts. Pruning keeps
+        # disk use near 16 GB, but the first sync still downloads and
+        # validates the whole chain (~800 GB) and takes hours to days.
+        # Edit this file to raise prune (e.g. prune=10000) -- the wrapper
+        # never overwrites an existing bitcoin.conf.
+        server=1
+        rest=1
+        prune=550
+        dbcache=256
+        maxconnections=8
+        maxmempool=512
+        maxuploadtarget=5000
+        listen=1
+        port=8333
+        rpcport=8332
+        rpcbind=0.0.0.0
+        rpcallowip=0.0.0.0/0
+        addresstype=bech32
+        changetype=bech32
+        EOF
+          chmod 644 "$DATADIR/bitcoin.conf" 2>/dev/null
+        fi
+        echo "$DATADIR" > /tmp/bitcoind-datadir
+        exec bitcoind -datadir="$DATADIR"
+        # WRAPPER-END
+    # Healthcheck: real probe with the image's own
+    # bitcoin-cli (getblockcount answers once RPC is up,
+    # including during initial block download). The
+    # effective datadir comes from the marker file the
+    # wrapper writes, so the D18 fallback path is probed
+    # too. Not a --version probe. No curl/wget in the image.
+    healthcheck:
+      test: ["CMD", "sh", "-c", "D=$(cat /tmp/bitcoind-datadir 2>/dev/null || echo /data/.bitcoin); bitcoin-cli -datadir=\"$D\" getblockcount >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19725
+    protocol: http
